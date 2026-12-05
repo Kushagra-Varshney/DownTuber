@@ -1,6 +1,8 @@
 """Dad's YouTube Downloader: paste a link, pick Video or MP3, press Download."""
 
+import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
@@ -34,7 +36,9 @@ except ImportError:
     APP_VERSION = "dev"
 
 REPO = "Kushagra-Varshney/DownTuber"
-LATEST_EXE_URL = f"https://github.com/{REPO}/releases/latest/download/YouTubeDownloader.exe"
+EXE_ASSET = "YouTubeDownloader.exe"
+LATEST_EXE_URL = f"https://github.com/{REPO}/releases/latest/download/{EXE_ASSET}"
+RELEASES_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 IS_WINDOWS = sys.platform == "win32"
 
 # Download in 2 MB pieces (default 9 MB) so the progress bar moves smoothly.
@@ -309,6 +313,105 @@ def save_settings(settings):
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+# --- Self-update (Windows exe) -----------------------------------------------
+# Windows won't let a running exe be overwritten, but it does let it be renamed.
+# So: download the new exe next to the old one, rename the old one to .old,
+# give the new one its name, restart. The next start deletes the .old file.
+# The path stays the same, so desktop shortcuts keep working, and a file the
+# app downloads itself isn't flagged by "Windows protected your PC".
+def can_self_update():
+    return IS_WINDOWS and getattr(sys, "frozen", False)
+
+
+def latest_release():
+    """Newest GitHub release as {"tag", "url", "size", "sha256"}, or None."""
+    request = urllib.request.Request(RELEASES_API, headers={"User-Agent": "YouTubeDownloader",
+                                                            "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(request, timeout=8) as response:
+        release = json.load(response)
+    asset = next((a for a in release.get("assets", []) if a.get("name") == EXE_ASSET), None)
+    if not release.get("tag_name") or not asset:
+        return None
+    digest = asset.get("digest") or ""
+    return {"tag": release["tag_name"], "url": asset["browser_download_url"], "size": asset.get("size") or 0,
+            "sha256": digest.removeprefix("sha256:") if digest.startswith("sha256:") else None}
+
+
+def retry(fn, *args, attempts=20, delay=0.5):
+    """Antivirus often holds a freshly written exe for a moment; wait it out."""
+    for attempt in range(attempts):
+        try:
+            return fn(*args)
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
+def download_update(release, dest, progress=None):
+    """Download the new exe to dest, checking it's complete, intact and a Windows program."""
+    part = dest + ".part"
+    sha256 = hashlib.sha256()
+    done = 0
+    request = urllib.request.Request(release["url"], headers={"User-Agent": "YouTubeDownloader"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response, open(part, "wb") as f:
+            total = release["size"] or int(response.headers.get("Content-Length") or 0)
+            while chunk := response.read(256 * 1024):
+                f.write(chunk)
+                sha256.update(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(done, total)
+        with open(part, "rb") as f:
+            if f.read(2) != b"MZ":
+                raise ValueError("the download is not a Windows program")
+        if release["size"] and done != release["size"]:
+            raise ValueError("the download is incomplete")
+        if release["sha256"] and sha256.hexdigest() != release["sha256"]:
+            raise ValueError("the download is damaged")
+        retry(os.replace, part, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(part)
+        raise
+
+
+def install_update(new_path, exe_path):
+    old_path = exe_path + ".old"
+    if os.path.exists(old_path):
+        retry(os.remove, old_path)
+    retry(os.replace, exe_path, old_path)  # allowed even while it's running
+    try:
+        retry(os.replace, new_path, exe_path)
+    except BaseException:
+        os.replace(old_path, exe_path)
+        raise
+
+
+def relaunch(exe_path, args=()):
+    """Start a fresh, independent copy of the exe."""
+    here = getattr(sys, "_MEIPASS", None)
+    env = {k: v for k, v in os.environ.items() if not (here and here in v)}  # e.g. TCL_LIBRARY
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # don't reuse this copy's unpacked files
+    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if IS_WINDOWS else 0
+    subprocess.Popen([exe_path, *args], env=env, cwd=os.path.dirname(exe_path), creationflags=flags,
+                     close_fds=True)
+
+
+def remove_old_update(exe_path, wait=30):
+    """Delete files left by an update; the old copy can take a few seconds to exit."""
+    for path in (exe_path + ".old", exe_path + ".new", exe_path + ".new.part"):
+        deadline = time.monotonic() + wait
+        while os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.5)
 
 
 # --- Downloading -------------------------------------------------------------
@@ -598,6 +701,7 @@ class YouTubeDownloader:
             "play_btn": icon("play", TEXT, 13),
             "folder": icon("folder", TEXT, 16),
             "download": icon("download", ON_ACCENT, 19),
+            "download_off": icon("download", FAINT, 19),
             "cancel": icon("close", TEXT, 15),
             "paste": icon("paste", TEXT, 15),
             "update": icon("update", ACCENT, 13),
@@ -616,6 +720,9 @@ class YouTubeDownloader:
         self.cancel_flag = threading.Event()
         self.last_clipboard = None
         self.last_file = None
+        self.updating = False
+        self.update_release = None
+        self.update_posted = 0.0
         self.debounce_job = None
         self.progress_started = 0.0
         self.progress_posted = 0.0
@@ -632,6 +739,8 @@ class YouTubeDownloader:
         self.app.after(50, self.process_events)
         self.app.after(300, self.check_clipboard)
         threading.Thread(target=self.check_for_update, daemon=True).start()
+        if can_self_update():
+            threading.Thread(target=remove_old_update, args=(sys.executable,), daemon=True).start()
 
     # ----- layout -----
     def build_ui(self):
@@ -759,10 +868,11 @@ class YouTubeDownloader:
                                     wraplength=410)
         self.caption.pack(fill="x", pady=(12, 0))
 
-        self.update_btn = ctk.CTkButton(self.app, text="Update available", image=self.icons["update"],
-                                        compound="left", width=164, height=30, corner_radius=15,
+        self.update_btn = ctk.CTkButton(self.app, text="Update now", image=self.icons["update"],
+                                        compound="left", width=128, height=30, corner_radius=15,
                                         fg_color=UPDATE_BG, hover_color=UPDATE_HOVER, text_color=ACCENT,
-                                        font=font(13, "medium"), command=self.open_update)
+                                        text_color_disabled=ACCENT, font=font(13, "medium"),
+                                        command=self.on_update_click)
 
     def build_entry_menu(self):
         menu = Menu(self.app, tearoff=0, bg=SURFACE, fg=TEXT, activebackground=SURFACE_HOVER,
@@ -797,7 +907,7 @@ class YouTubeDownloader:
     # ----- link handling -----
     def check_clipboard(self):
         """Fill in a YouTube link copied while the app was in the background."""
-        if self.downloading:
+        if self.downloading or self.updating:
             return
         try:
             text = self.app.clipboard_get().strip()
@@ -969,6 +1079,8 @@ class YouTubeDownloader:
         self.quality_pills.set_enabled(enabled)
 
     def on_download_click(self):
+        if self.updating:
+            return
         if self.downloading:
             self.cancel_flag.set()
             self.download_btn.configure(text="Cancelling…", state="disabled")
@@ -1120,22 +1232,80 @@ class YouTubeDownloader:
         if not APP_VERSION.startswith("v"):  # dev and preview builds don't nag
             return
         try:
-            request = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
-                                             headers={"User-Agent": "YouTubeDownloader"})
-            with urllib.request.urlopen(request, timeout=8) as response:
-                latest = json.load(response).get("tag_name", "")
+            release = latest_release()
         except Exception:
             return
-        if latest and latest != APP_VERSION:
-            self.post(self.show_update_button)
+        if release and release["tag"] != APP_VERSION:
+            self.post(self.show_update_button, release)
 
-    def show_update_button(self):
+    def show_update_button(self, release):
+        self.update_release = release
         self.update_btn.place(relx=1.0, x=-20, y=8, anchor="ne")
 
-    def open_update(self):
+    def on_update_click(self):
+        if self.updating:
+            return
+        if not can_self_update():
+            self.update_in_browser()
+            return
+        if self.downloading:
+            self.show_message("Let the download finish, then press Update now.", error=True)
+            return
+        self.updating = True
+        self.set_inputs_enabled(False)
+        self.download_btn.configure(state="disabled", fg_color=SURFACE, text_color_disabled=FAINT,
+                                    image=self.icons["download_off"])
+        self.update_btn.configure(text="Updating…", state="disabled")
+        self.show_message("Getting the new version. This takes a minute…")
+        threading.Thread(target=self._run_update, args=(self.update_release,), daemon=True).start()
+
+    def _run_update(self, release):
+        exe = sys.executable
+        new = exe + ".new"
+        try:
+            download_update(release, new, progress=self._on_update_progress)
+            install_update(new, exe)
+        except Exception:
+            traceback.print_exc()
+            with contextlib.suppress(OSError):
+                os.remove(new)
+            self.post(self.on_update_failed)
+            return
+        self.post(self.on_update_installed)
+
+    def _on_update_progress(self, done, total):
+        now = time.monotonic()
+        if total and (now - self.update_posted >= 0.2 or done >= total):
+            self.update_posted = now
+            self.post(lambda: self.update_btn.configure(text=f"Updating… {int(done * 100 / total)}%"))
+
+    def on_update_installed(self):
+        self.show_message("Updated! Opening the new version…")
+        self.update_btn.configure(text="Restarting…")
+
+        def restart():
+            try:
+                relaunch(sys.executable)
+            except Exception:
+                traceback.print_exc()
+                self.show_message("Updated! Close this window and open the app again.")
+                return
+            self.app.destroy()
+
+        self.app.after(900, restart)
+
+    def on_update_failed(self):
+        self.updating = False
+        self.set_inputs_enabled(True)
+        self.style_download_button(downloading=False)
+        self.update_btn.configure(text="Update now", state="normal")
+        self.update_in_browser(failed=True)
+
+    def update_in_browser(self, failed=False):
         webbrowser.open(LATEST_EXE_URL)
-        self.show_message("The new version is downloading in your browser. Open it from your "
-                          "Downloads folder, then close this window.")
+        lead = "Couldn't update by itself, so the new version" if failed else "The new version"
+        self.show_message(f"{lead} is downloading in your browser. Open it from your Downloads folder, "
+                          "then close this window.", error=failed)
 
     def on_close(self):
         self.cancel_flag.set()
@@ -1166,7 +1336,38 @@ def self_test(url, out_dir):
     return log
 
 
+def update_test(stage, log_path):
+    """CI check of the exe swap + restart, run on real Windows. Before starting it,
+    CI puts a copy of the exe next to it named <exe>.new."""
+    exe = sys.executable
+
+    def log(line):
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    try:
+        if stage == "--update-test":
+            install_update(exe + ".new", exe)
+            log("swapped: running exe renamed to .old, new exe in its place")
+            relaunch(exe, ["--update-test-relaunched", log_path])
+            log("relaunched the new exe")
+            return 0
+        log("new exe started")
+        remove_old_update(exe, wait=60)
+        left = [os.path.basename(p) for p in (exe + ".old", exe + ".new") if os.path.exists(p)]
+        if left or not os.path.exists(exe):
+            raise RuntimeError(f"files left behind: {left}")
+        log("old exe cleaned up")
+        log("UPDATE-TEST PASSED")
+        return 0
+    except Exception as e:
+        log(f"UPDATE-TEST FAILED: {type(e).__name__}: {e}")
+        return 1
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] in ("--update-test", "--update-test-relaunched"):
+        sys.exit(update_test(sys.argv[1], os.path.abspath(sys.argv[2])))
     if len(sys.argv) == 4 and sys.argv[1] == "--self-test":
         # The windowed exe has no console, so results go to a log file.
         test_url, log_path = sys.argv[2], os.path.abspath(sys.argv[3])

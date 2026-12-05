@@ -17,7 +17,7 @@ This link always gives the newest version. If downloads stop working, download i
 - 🕘 Last three downloads, one click to open
 - 💾 Remembers your choices (Video/MP3, quality, folder) and never overwrites a file
 - 💬 Plain-language messages when something goes wrong
-- 🔔 Tells you when a newer version is available
+- 🔔 One-click **Update now** when a newer version is out
 
 ## How to Use
 
@@ -31,7 +31,8 @@ This link always gives the newest version. If downloads stop working, download i
 ## How builds work (for Kushagra)
 
 GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) builds the exe on Windows,
-then runs it in `--self-test` mode (a real YouTube download + ffmpeg merge) before publishing:
+then tests it before publishing: `--self-test` does a real YouTube download + ffmpeg merge, and
+`--update-test` checks the in-app updater can swap the running exe and restart:
 
 - **Push to `main`**: publishes a new release. The link above always points at the latest one.
 - **Push to any other branch**: updates the [`preview`](https://github.com/Kushagra-Varshney/DownTuber/releases/tag/preview) pre-release, for testing before Dad gets it.
@@ -40,6 +41,19 @@ then runs it in `--self-test` mode (a real YouTube download + ffmpeg merge) befo
 - **Manually**: Actions tab → "Build Windows exe" → Run workflow.
 
 GitHub disables scheduled workflows after 60 days without commits; re-enable from the Actions tab if that happens.
+
+### How Dad gets updates
+
+When the app opens it asks GitHub for the latest release. If that's newer than the version
+stamped into the exe, a green **Update now** button appears in the top-right corner. Clicking it:
+
+1. downloads the new exe next to the current one, checking its size and SHA-256 against the release;
+2. renames the running exe to `.old` (Windows allows renaming a running exe, not overwriting it)
+   and gives the new one its name, so desktop shortcuts keep working;
+3. restarts into the new version, which deletes the `.old` file.
+
+If anything fails, the old exe is left as it was and the browser downloads the new version
+instead. Builds from branches (`preview-…`) and local runs never show the button.
 
 ### Building locally on Windows
 
