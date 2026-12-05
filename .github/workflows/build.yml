@@ -20,9 +20,6 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  SELF_TEST_URL: https://www.youtube.com/watch?v=jNQXAC9IVRw
-
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -77,12 +74,15 @@ jobs:
       - name: Build exe
         run: python build.py
 
-      - name: Self-test the built exe (real YouTube download + ffmpeg merge)
+      # No real YouTube download here: YouTube refuses downloads from GitHub's
+      # data-centre machines (bot check, then 403). This checks everything the
+      # exe ships with instead: fonts, icons, ffmpeg merge + MP3, bundled node.
+      - name: Self-test the built exe (fonts, icons, ffmpeg, node)
         shell: pwsh
-        timeout-minutes: 5
+        timeout-minutes: 3
         run: |
           $log = Join-Path $env:RUNNER_TEMP "selftest\log.txt"
-          $p = Start-Process -FilePath "dist\YouTubeDownloader.exe" -ArgumentList @("--self-test", $env:SELF_TEST_URL, "`"$log`"") -Wait -PassThru
+          $p = Start-Process -FilePath "dist\YouTubeDownloader.exe" -ArgumentList @("--self-test", "`"$log`"") -Wait -PassThru
           if (Test-Path $log) { Get-Content $log } else { Write-Host "No log written" }
           if ($p.ExitCode -ne 0) { Write-Host "::error::Self-test failed (exit code $($p.ExitCode))"; exit 1 }
 

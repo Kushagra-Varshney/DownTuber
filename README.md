@@ -31,8 +31,10 @@ This link always gives the newest version. If downloads stop working, download i
 ## How builds work (for Kushagra)
 
 GitHub Actions ([`.github/workflows/build.yml`](.github/workflows/build.yml)) builds the exe on Windows,
-then tests it before publishing: `--self-test` does a real YouTube download + ffmpeg merge, and
-`--update-test` checks the in-app updater can swap the running exe and restart:
+then tests it before publishing: `--self-test` checks the bundled fonts, icons, ffmpeg (merge + MP3)
+and node, and `--update-test` checks the in-app updater can swap the running exe and restart.
+CI can't test a real download: YouTube refuses downloads from GitHub's data-centre machines.
+To check one from a home connection, run `YouTubeDownloader.exe --self-test <youtube-url> log.txt`.
 
 - **Push to `main`**: publishes a new release. The link above always points at the latest one.
 - **Push to any other branch**: updates the [`preview`](https://github.com/Kushagra-Varshney/DownTuber/releases/tag/preview) pre-release, for testing before Dad gets it.

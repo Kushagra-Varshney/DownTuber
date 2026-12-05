@@ -547,6 +547,15 @@ def run_ffmpeg(ffmpeg_path, args):
         raise Exception(f"ffmpeg failed: {lines[-1] if lines else result.returncode}")
 
 
+def merge_args(video_path, audio_path):
+    # Both parts are MP4-compatible already: copy, don't re-encode
+    return ["-i", video_path, "-i", audio_path, "-c", "copy"]
+
+
+def mp3_args(audio_path):
+    return ["-i", audio_path, "-vn", "-c:a", "libmp3lame", "-q:a", "2"]
+
+
 def estimate_sizes(yt):
     """{'audio': (bytes, 'MP3'), '1080p': (bytes, actual resolution), ...}"""
     audio = pick_audio_stream(yt)
@@ -618,15 +627,14 @@ def download(yt, mode, quality, folder, progress=None, stage=None, cancelled=lam
             if cancelled():
                 raise Cancelled()
             stage("Finishing up…")
-            # Both parts are MP4-compatible already: copy, don't re-encode
-            return convert(["-i", video_path, "-i", audio_path, "-c", "copy"], ".mp4")
+            return convert(merge_args(video_path, audio_path), ".mp4")
 
         audio_path = fetch(audio, "audio.m4a", "Downloading audio…")
         if cancelled():
             raise Cancelled()
         if ffmpeg:
             stage("Converting to MP3…")
-            return convert(["-i", audio_path, "-vn", "-c:a", "libmp3lame", "-q:a", "2"], ".mp3")
+            return convert(mp3_args(audio_path), ".mp3")
         final = unique_path(folder, title, ".m4a")
         shutil.move(audio_path, final)
         return final
@@ -1388,11 +1396,10 @@ class YouTubeDownloader:
         self.app.mainloop()
 
 
-def self_test(url, out_dir, log):
-    """Headless check of the built exe (used by CI): download a real video as MP4
-    and as MP3 through the same code the app uses. Appends to log; raises on failure."""
+def check_bundle(log):
+    """Checks that need no YouTube: everything the exe ships with is there and works.
+    (YouTube refuses downloads from data-centre machines like GitHub's, so CI runs only this.)"""
     log.append(f"version: {APP_VERSION}")
-    log.append(f"ffmpeg: {get_ffmpeg_path()}")
     icons = sorted(f[:-4] for f in os.listdir(ICON_DIR) if f.endswith(".svg"))
     for name in icons:
         if render_svg(name, ACCENT, (32, 32)).getbbox() is None:
@@ -1401,6 +1408,41 @@ def self_test(url, out_dir, log):
     missing_fonts = [f for f, _ in DM_SANS.values() if not os.path.exists(os.path.join(FONT_DIR, f))]
     if missing_fonts:
         raise RuntimeError(f"fonts missing: {missing_fonts}")
+    log.append("fonts: DM Sans present")
+
+    ffmpeg = get_ffmpeg_path()
+    if not ffmpeg:
+        raise MissingFFmpeg()
+    with tempfile.TemporaryDirectory(prefix="ytdl-check-") as tmp:
+        video, audio = os.path.join(tmp, "video.mp4"), os.path.join(tmp, "audio.m4a")
+        run_ffmpeg(ffmpeg, ["-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10", "-c:v", "mpeg4", video])
+        run_ffmpeg(ffmpeg, ["-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", audio])
+        for args, name in ((merge_args(video, audio), "merged.mp4"), (mp3_args(audio), "sound.mp3")):
+            out = os.path.join(tmp, name)
+            run_ffmpeg(ffmpeg, [*args, out])
+            if os.path.getsize(out) < 1000:
+                raise RuntimeError(f"ffmpeg made an empty {name}")
+    log.append(f"ffmpeg: merges MP4 and converts MP3 ({ffmpeg})")
+
+    # The bundled node decodes YouTube's stream signatures through pytubefix's runner
+    from pytubefix.sig_nsig.node_runner import NodeRunner
+    runner = NodeRunner("var _yt_player={};(function(g){var add1=function(x){return x+1};})(_yt_player);")
+    try:
+        runner.load_function("add1")
+        result = runner.call([41])
+    finally:
+        runner.close()
+    if result != 42:
+        raise RuntimeError(f"node runner returned {result!r}")
+    log.append(f"node: runs pytubefix's script runner ({NodeRunner._node_path()})")
+
+
+def self_test(url, out_dir, log):
+    """check_bundle(), then (if url is given) a real MP4 + MP3 download through the
+    same code the app uses. Run that part from a home connection. Raises on failure."""
+    check_bundle(log)
+    if not url:
+        return
     attempts = []
     try:
         yt = open_video(url, attempts=attempts)
@@ -1449,9 +1491,10 @@ def update_test(stage, log_path):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] in ("--update-test", "--update-test-relaunched"):
         sys.exit(update_test(sys.argv[1], os.path.abspath(sys.argv[2])))
-    if len(sys.argv) == 4 and sys.argv[1] == "--self-test":
-        # The windowed exe has no console, so results go to a log file.
-        test_url, log_path = sys.argv[2], os.path.abspath(sys.argv[3])
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--self-test":
+        # --self-test [url] log   (the windowed exe has no console, so results go to a log file)
+        test_url = sys.argv[2] if len(sys.argv) == 4 else None
+        log_path = os.path.abspath(sys.argv[-1])
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
         lines = []
         try:
