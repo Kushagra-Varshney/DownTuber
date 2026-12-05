@@ -1,12 +1,73 @@
 import customtkinter as ctk
 from pytubefix import YouTube
-from pytubefix.cli import on_progress
 import os
+import re
 import sys
 import threading
 import subprocess
 import shutil
 from tkinter import filedialog
+
+
+# pytubefix runs a bundled node.exe (to pass YouTube's bot check) and we run
+# ffmpeg to merge video + audio. In the windowed exe each of those would flash
+# a black console window, so start every child process without one.
+if sys.platform == "win32" and getattr(sys, "frozen", False):
+    class _NoConsolePopen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _NoConsolePopen
+
+
+def safe_filename(title, fallback):
+    """Strip only characters Windows forbids, so Hindi/other titles stay readable."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", title).strip().rstrip(".")
+    return name[:80].strip() or fallback
+
+
+def resolution_height(stream):
+    match = re.match(r"(\d+)", stream.resolution or "")
+    return int(match.group(1)) if match else 0
+
+
+def pick_video_stream(yt, resolution):
+    """Best MP4 video-only stream at (or below) the requested resolution.
+
+    Prefers H.264 over AV1 because AV1 doesn't play on many Windows PCs
+    without an extra codec.
+    """
+    streams = [s for s in yt.streams.filter(adaptive=True, only_video=True, file_extension="mp4") if s.resolution]
+    if not streams:
+        return None
+    target = int(resolution.rstrip("p"))
+    candidates = [s for s in streams if resolution_height(s) <= target] or streams
+    best_height = max(resolution_height(s) for s in candidates)
+    same_height = [s for s in candidates if resolution_height(s) == best_height]
+    h264 = [s for s in same_height if (s.video_codec or "").startswith("avc1")]
+    return (h264 or same_height)[0]
+
+
+def pick_audio_stream(yt):
+    """Highest-bitrate M4A audio, preferring the original (non-DRC, default-language) track."""
+    streams = list(yt.streams.filter(only_audio=True, file_extension="mp4"))
+    if not streams:
+        return None
+
+    def score(s):
+        abr = int(re.sub(r"\D", "", s.abr or "") or 0)
+        is_default = getattr(s, "is_default_audio_track", True) is not False
+        return (is_default, not getattr(s, "is_drc", False), abr)
+
+    return max(streams, key=score)
+
+
+def run_ffmpeg(ffmpeg_path, args):
+    result = subprocess.run([ffmpeg_path, "-y", *args], capture_output=True)
+    if result.returncode != 0:
+        lines = result.stderr.decode(errors="replace").strip().splitlines()
+        raise Exception(f"ffmpeg failed: {lines[-1] if lines else result.returncode}")
 
 
 def get_ffmpeg_path():
@@ -333,128 +394,84 @@ class YouTubeDownloader:
             self.app.update()
 
             quality = self.quality_var.get()
+            ffmpeg_path = get_ffmpeg_path()
+            safe_title = safe_filename(yt.title, yt.video_id)
+            audio_name = f"{safe_title}_audio_temp.m4a"
+            audio_path = os.path.join(self.download_path, audio_name)
 
             if quality == "Audio Only":
+                audio_stream = pick_audio_stream(yt)
+                if not audio_stream:
+                    raise Exception("No audio found for this video")
+                self.current_temp_files = [audio_path]
                 if self.cancel_download:
                     raise Exception("Download cancelled")
-                # Download audio only
-                stream = yt.streams.filter(only_audio=True).first()
-                out_file = stream.download(output_path=self.download_path)
-                self.current_temp_files.append(out_file)
-                # Convert to mp3
-                base, ext = os.path.splitext(out_file)
-                new_file = base + '.mp3'
-                if os.path.exists(new_file):
-                    os.remove(new_file)
-                os.rename(out_file, new_file)
-                self.current_temp_files = []
-            else:
-                # Get video stream based on quality
-                res = quality  # "1080p", "720p", "480p", or "360p"
+                audio_stream.download(output_path=self.download_path, filename=audio_name)
 
-                # First try progressive (combined video+audio) - works for 720p and below
-                stream = yt.streams.filter(
-                    progressive=True,
-                    file_extension='mp4',
-                    resolution=res
-                ).first()
-
-                if stream:
-                    if self.cancel_download:
-                        raise Exception("Download cancelled")
-                    # Progressive stream found, download directly
-                    stream.download(output_path=self.download_path)
+                if ffmpeg_path:
+                    # Real MP3 conversion (the old code only renamed the file)
+                    self.status_label.configure(text="Converting to MP3...", text_color="#ffd700")
+                    self.app.update()
+                    final_path = os.path.join(self.download_path, f"{safe_title}.mp3")
+                    run_ffmpeg(ffmpeg_path, ["-i", audio_path, "-vn", "-c:a", "libmp3lame", "-q:a", "2", final_path])
+                    os.remove(audio_path)
                 else:
-                    # Need to download video and audio separately and merge
-                    # Check if ffmpeg is available
-                    ffmpeg_path = get_ffmpeg_path()
-                    if not ffmpeg_path:
-                        self.status_label.configure(
-                            text=f"{res} needs ffmpeg, using best available...",
-                            text_color="#ffa500"
-                        )
-                        self.app.update()
-                        # Fallback to best progressive
-                        stream = yt.streams.filter(
-                            progressive=True,
-                            file_extension='mp4'
-                        ).order_by('resolution').desc().first()
-                        if self.cancel_download:
-                            raise Exception("Download cancelled")
-                        stream.download(output_path=self.download_path)
-                    else:
-                        # Download video and audio separately
-                        self.status_label.configure(
-                            text=f"Downloading {res} video...",
-                            text_color="#ffd700"
-                        )
-                        self.app.update()
+                    final_path = os.path.join(self.download_path, f"{safe_title}.m4a")
+                    os.replace(audio_path, final_path)
+                self.current_temp_files = []
 
-                        # Get video stream (adaptive)
-                        video_stream = yt.streams.filter(
-                            adaptive=True,
-                            file_extension='mp4',
-                            resolution=res
-                        ).first()
+            elif not ffmpeg_path:
+                # YouTube has stopped offering combined video+audio files for most
+                # videos, so without ffmpeg to merge them we can rarely help.
+                stream = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc().first()
+                if not stream:
+                    raise Exception("ffmpeg is missing, cannot merge video")
+                if self.cancel_download:
+                    raise Exception("Download cancelled")
+                stream.download(output_path=self.download_path, filename=f"{safe_title}.mp4")
 
-                        if not video_stream:
-                            # Try to get highest available
-                            video_stream = yt.streams.filter(
-                                adaptive=True,
-                                file_extension='mp4'
-                            ).order_by('resolution').desc().first()
-                            self.status_label.configure(
-                                text=f"Using {video_stream.resolution}...",
-                                text_color="#ffa500"
-                            )
-                            self.app.update()
+            else:
+                # YouTube serves video and audio separately: download both, then merge.
+                video_stream = pick_video_stream(yt, quality)
+                audio_stream = pick_audio_stream(yt)
+                if not video_stream or not audio_stream:
+                    raise Exception("No downloadable streams found")
 
-                        # Get audio stream
-                        audio_stream = yt.streams.filter(
-                            only_audio=True,
-                            file_extension='mp4'
-                        ).order_by('abr').desc().first()
+                if video_stream.resolution != quality:
+                    status = f"{quality} not available, using {video_stream.resolution}..."
+                    status_color = "#ffa500"
+                else:
+                    status = f"Downloading {quality} video..."
+                    status_color = "#ffd700"
+                self.status_label.configure(text=status, text_color=status_color)
+                self.app.update()
 
-                        # Download both to temp files
-                        safe_title = "".join(c for c in yt.title if c.isalnum() or c in (' ', '-', '_')).strip()[:50]
-                        video_path = os.path.join(self.download_path, f"{safe_title}_video_temp.mp4")
-                        audio_path = os.path.join(self.download_path, f"{safe_title}_audio_temp.mp4")
-                        final_path = os.path.join(self.download_path, f"{safe_title}.mp4")
+                video_name = f"{safe_title}_video_temp.mp4"
+                video_path = os.path.join(self.download_path, video_name)
+                final_path = os.path.join(self.download_path, f"{safe_title}.mp4")
+                self.current_temp_files = [video_path, audio_path]
 
-                        self.current_temp_files = [video_path, audio_path]
+                if self.cancel_download:
+                    raise Exception("Download cancelled")
+                video_stream.download(output_path=self.download_path, filename=video_name)
 
-                        if self.cancel_download:
-                            raise Exception("Download cancelled")
+                if self.cancel_download:
+                    raise Exception("Download cancelled")
+                self.status_label.configure(text="Downloading audio...", text_color="#ffd700")
+                self.app.update()
+                audio_stream.download(output_path=self.download_path, filename=audio_name)
 
-                        video_stream.download(output_path=self.download_path, filename=f"{safe_title}_video_temp.mp4")
+                if self.cancel_download:
+                    raise Exception("Download cancelled")
+                self.status_label.configure(text="Merging files...", text_color="#ffd700")
+                self.app.update()
 
-                        if self.cancel_download:
-                            raise Exception("Download cancelled")
+                # Both inputs are already MP4-compatible (H.264/AV1 + AAC): copy, no re-encode
+                run_ffmpeg(ffmpeg_path, ["-i", video_path, "-i", audio_path, "-c", "copy", final_path])
 
-                        self.status_label.configure(text="Downloading audio...", text_color="#ffd700")
-                        self.app.update()
-                        audio_stream.download(output_path=self.download_path, filename=f"{safe_title}_audio_temp.mp4")
-
-                        if self.cancel_download:
-                            raise Exception("Download cancelled")
-
-                        self.status_label.configure(text="Merging files...", text_color="#ffd700")
-                        self.app.update()
-
-                        # Merge with ffmpeg
-                        subprocess.run([
-                            ffmpeg_path, '-y',
-                            '-i', video_path,
-                            '-i', audio_path,
-                            '-c:v', 'copy',
-                            '-c:a', 'aac',
-                            final_path
-                        ], capture_output=True)
-
-                        # Clean up temp files
-                        os.remove(video_path)
-                        os.remove(audio_path)
-                        self.current_temp_files = []
+                os.remove(video_path)
+                os.remove(audio_path)
+                self.current_temp_files = []
 
             self.progress_bar.set(1)
             self.status_label.configure(
@@ -484,6 +501,39 @@ class YouTubeDownloader:
         self.app.mainloop()
 
 
+def self_test(url, out_dir):
+    """Headless check of the built exe (used by CI): download and merge real streams
+    using the bundled node and ffmpeg. Returns log lines; raises on failure."""
+    log = []
+    yt = YouTube(url)
+    log.append(f"title: {yt.title}")
+    video = pick_video_stream(yt, "360p")
+    audio = pick_audio_stream(yt)
+    log.append(f"video: itag {video.itag} {video.resolution} {video.video_codec}")
+    log.append(f"audio: itag {audio.itag} {audio.abr} {audio.audio_codec}")
+    video_path = video.download(output_path=out_dir, filename="selftest_video.mp4")
+    audio_path = audio.download(output_path=out_dir, filename="selftest_audio.m4a")
+    ffmpeg_path = get_ffmpeg_path()
+    log.append(f"ffmpeg: {ffmpeg_path}")
+    if ffmpeg_path:
+        merged = os.path.join(out_dir, "selftest_merged.mp4")
+        run_ffmpeg(ffmpeg_path, ["-i", video_path, "-i", audio_path, "-c", "copy", merged])
+        log.append(f"merged: {os.path.getsize(merged)} bytes")
+    return log
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--self-test":
+        # The windowed exe has no console, so results go to a log file.
+        test_url, log_path = sys.argv[2], os.path.abspath(sys.argv[3])
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        try:
+            lines, code = self_test(test_url, os.path.dirname(log_path)) + ["SELF-TEST PASSED"], 0
+        except Exception as e:
+            lines, code = [f"SELF-TEST FAILED: {type(e).__name__}: {e}"], 1
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        sys.exit(code)
+
     app = YouTubeDownloader()
     app.run()

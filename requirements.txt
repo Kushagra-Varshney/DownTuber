@@ -1,3 +1,5 @@
 customtkinter>=5.2.0
-pytubefix>=6.9.0
+# pytubefix must stay recent: YouTube changes break old versions (bot detection).
+# 11.x pulls in nodejs-wheel-binaries, which build.py bundles into the exe.
+pytubefix>=11.4.0
 pyinstaller>=6.0.0

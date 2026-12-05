@@ -1,0 +1,106 @@
+name: Build Windows exe
+
+# - push to main      -> build, self-test, publish a release (permanent "latest" link)
+# - push to a branch  -> build, self-test, refresh the "preview" pre-release
+# - daily schedule    -> rebuild + release only if a newer pytubefix is out
+#                        (YouTube breaks old versions; pytubefix ships the fix)
+# - manual run        -> always rebuild
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["**.md"]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SELF_TEST_URL: https://www.youtube.com/watch?v=jNQXAC9IVRw
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          latest=$(curl -fsSL https://pypi.org/pypi/pytubefix/json | jq -r .info.version)
+          echo "Latest pytubefix on PyPI: $latest"
+          if [ "$EVENT" != "schedule" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          released=$(gh release view --repo "$GITHUB_REPOSITORY" --json name -q .name 2>/dev/null || echo "none")
+          echo "Latest release: $released"
+          if [[ "$released" == *"(pytubefix $latest)"* ]]; then
+            echo "Already built with pytubefix $latest, nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Build exe
+        run: python build.py
+
+      - name: Self-test the built exe (real YouTube download + ffmpeg merge)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "selftest\log.txt"
+          $p = Start-Process -FilePath "dist\YouTubeDownloader.exe" -ArgumentList @("--self-test", $env:SELF_TEST_URL, "`"$log`"") -Wait -PassThru
+          if (Test-Path $log) { Get-Content $log } else { Write-Host "No log written" }
+          if ($p.ExitCode -ne 0) { Write-Host "::error::Self-test failed (exit code $($p.ExitCode))"; exit 1 }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: YouTubeDownloader
+          path: dist/YouTubeDownloader.exe
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pytubefix=$(python -c "import importlib.metadata as m; print(m.version('pytubefix'))")
+          tag="v$(date -u +%Y.%m.%d)-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" dist/YouTubeDownloader.exe \
+            --target "$GITHUB_SHA" --latest \
+            --title "YouTube Downloader $tag (pytubefix $pytubefix)" \
+            --notes "Download **YouTubeDownloader.exe** below and double-click it.
+          If Windows shows \"Windows protected your PC\", click **More info** → **Run anyway**.
+
+          Permanent link to the newest version: https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/YouTubeDownloader.exe"
+
+      - name: Publish preview pre-release
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete preview --cleanup-tag --yes || true
+          gh release create preview dist/YouTubeDownloader.exe \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "Preview build ($GITHUB_REF_NAME)" \
+            --notes "Test build from branch \`$GITHUB_REF_NAME\` ($GITHUB_SHA). Not for Dad yet."
