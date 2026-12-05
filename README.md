@@ -9,11 +9,15 @@ A simple, user-friendly YouTube video downloader with a nice dark-themed GUI.
 This link always gives the newest version. If downloads stop working, download it again.
 
 ## Features
-- 🎬 Download YouTube videos in 1080p, 720p, 480p or 360p
-- 🎵 Extract audio as MP3
-- 📊 Progress bar showing download status
-- 📁 Choose download location
-- 🌙 Clean dark theme
+- 🎬 Download YouTube videos in 1080p, 720p, 480p or 360p, or just the sound as MP3
+- 📋 Copy a link on YouTube and it fills itself in (or press **Paste**)
+- 🖼️ Shows the video's picture, title and length before you download
+- 📊 Clear progress: what it's doing, how much is done, time left, and a Cancel button
+- ▶️ When it's done: **Play** or **Show in folder**, plus a sound so you know it finished
+- 🕘 Last three downloads, one click to open
+- 💾 Remembers your choices (Video/MP3, quality, folder) and never overwrites a file
+- 💬 Plain-language messages when something goes wrong
+- 🔔 Tells you when a newer version is available
 
 ## How to Use
 

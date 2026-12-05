@@ -60,6 +60,20 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Stamp version
+        shell: bash
+        run: |
+          # Releases get a date+run tag; the app compares it with the latest release
+          # to show "Update available". Preview builds never nag.
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            tag="v$(date -u +%Y.%m.%d)-${GITHUB_RUN_NUMBER}"
+          else
+            tag="preview-${GITHUB_SHA::7}"
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "APP_VERSION = \"$tag\"" > app_version.py
+          cat app_version.py
+
       - name: Build exe
         run: python build.py
 
@@ -84,10 +98,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           pytubefix=$(python -c "import importlib.metadata as m; print(m.version('pytubefix'))")
-          tag="v$(date -u +%Y.%m.%d)-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" dist/YouTubeDownloader.exe \
+          gh release create "$TAG" dist/YouTubeDownloader.exe \
             --target "$GITHUB_SHA" --latest \
-            --title "YouTube Downloader $tag (pytubefix $pytubefix)" \
+            --title "YouTube Downloader $TAG (pytubefix $pytubefix)" \
             --notes "Download **YouTubeDownloader.exe** below and double-click it.
           If Windows shows \"Windows protected your PC\", click **More info** → **Run anyway**.
 

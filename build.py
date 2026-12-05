@@ -80,6 +80,10 @@ def verify_bundle(exe_path, ffmpeg_bundled):
         "nodejs_wheel/node.exe" if IS_WINDOWS else "nodejs_wheel/bin/node",
         "pytubefix/botGuard/vm/botGuard.js",
         "pytubefix/sig_nsig/vm/runner.js",
+        "assets/fonts/DMSans-Regular.ttf",
+        "assets/fonts/DMSans-Medium.ttf",
+        "assets/fonts/DMSans-SemiBold.ttf",
+        "assets/icons/open.svg",
     ]
     if ffmpeg_bundled:
         required.append("ffmpeg.exe")
@@ -123,6 +127,7 @@ def main():
         f"--add-data={ctk_path}{sep}customtkinter",
         "--collect-data=pytubefix",  # botGuard.js / runner.js
         f"--add-binary={node_path}{sep}{node_dest}",
+        f"--add-data={os.path.join(HERE, 'assets')}{sep}assets",  # DM Sans fonts + Lucide icons
     ]
     if ffmpeg_path:
         pyinstaller_args.append(f"--add-binary={ffmpeg_path}{sep}.")
