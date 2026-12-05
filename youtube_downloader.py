@@ -415,6 +415,78 @@ def remove_old_update(exe_path, wait=30):
 
 
 # --- Downloading -------------------------------------------------------------
+# YouTube clients to try, in order. YouTube flags each one separately: when it
+# asks one to "confirm you're not a bot", or refuses its download links (403),
+# the next often still works. Checked with pytubefix 11.4.0 (Dec 2026):
+#  - VISION_OS, ANDROID_VR: fast, no player script needed; ANDROID_VR gets 403s on some music videos
+#  - ANDROID_KIDS, IOS_KIDS: fast; refuse non-kids videos in <0.5 s but rescue those 403s
+#  - TV_SIMPLY: works when pytubefix can decode the player script YouTube happens to send
+#  - WEB/TV fail to decode; MWEB/WEB_SAFARI/IOS return empty streams without a PoToken
+CLIENTS = ["VISION_OS", "ANDROID_VR", "ANDROID_KIDS", "IOS_KIDS", "TV_SIMPLY"]
+
+# Problems with the video itself: another client won't help.
+VIDEO_ERRORS = tuple(filter(None, (getattr(yt_errors, name, None) for name in (
+    "VideoPrivate", "MembersOnly", "VideoRemovedByYouTubeForViolatingTOS", "VideoRemovedByUploader",
+    "AccountTerminated", "VideoBlockedByCopyright", "VideoRegionBlocked", "LiveStreamError",
+    "LiveStreamOffline", "LiveStreamEnded", "RecordingUnavailable",
+))))
+
+
+def other_client_might_work(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return True  # e.g. 403: YouTube refused this client's download links
+    # Not for problems with the video, cancelling, a missing ffmpeg, no internet or a full disk
+    return not isinstance(error, VIDEO_ERRORS + (Cancelled, MissingFFmpeg, OSError))
+
+
+def open_video(url, clients=CLIENTS, attempts=None):
+    """A YouTube object whose stream list loaded, trying each client in turn.
+    Raises the first client's error if none of them works."""
+    first_error = None
+    for client in clients:
+        try:
+            yt = YouTube(url, client=client)
+            yt.fallback_clients = []  # we choose the fallbacks (pytubefix's own include broken ones)
+            yt.streams  # makes the request; raises if YouTube refuses this client
+            yt.chosen_client = client
+            if attempts is not None:
+                attempts.append(f"{client}: ok")
+            return yt
+        except Exception as e:
+            if not other_client_might_work(e):
+                raise
+            if attempts is not None:
+                attempts.append(f"{client}: {type(e).__name__}")
+            first_error = first_error or e
+    raise first_error
+
+
+def download_any_client(url, yt, mode, quality, folder, progress=None, stage=None, cancelled=lambda: False,
+                        attempts=None):
+    """download(); if YouTube refuses this client part-way, start again with the next one."""
+    client = getattr(yt, "chosen_client", None)
+    later = CLIENTS[CLIENTS.index(client) + 1:] if client in CLIENTS else []
+    first_error = None
+    while True:
+        try:
+            return download(yt, mode, quality, folder, progress, stage, cancelled)
+        except Exception as e:
+            if not other_client_might_work(e):
+                raise
+            if attempts is not None:
+                attempts.append(f"{getattr(yt, 'chosen_client', '?')} download: {type(e).__name__}")
+            first_error = first_error or e
+        if not later:
+            raise first_error
+        if stage:
+            stage("Trying another way…")
+        try:
+            yt = open_video(url, later, attempts)
+        except Exception as e:
+            raise first_error if other_client_might_work(e) else e
+        later = later[later.index(yt.chosen_client) + 1:]
+
+
 class Cancelled(Exception):
     pass
 
@@ -965,7 +1037,7 @@ class YouTubeDownloader:
 
     def _fetch_info(self, url, token):
         try:
-            yt = YouTube(url)
+            yt = open_video(url)
             info = {"url": url, "yt": yt, "title": yt.title, "author": yt.author, "length": yt.length}
             info["sizes"] = estimate_sizes(yt)
             info["thumb"] = add_duration_badge(load_thumbnail(yt) or placeholder_thumbnail(),
@@ -1114,9 +1186,10 @@ class YouTubeDownloader:
 
     def _run_download(self, info, mode, quality, folder):
         try:
-            path = download(info["yt"], mode, quality, folder, progress=self._on_progress,
-                            stage=lambda text: self.post(self.set_stage, text),
-                            cancelled=self.cancel_flag.is_set)
+            path = download_any_client(info["url"], info["yt"], mode, quality, folder,
+                                       progress=self._on_progress,
+                                       stage=lambda text: self.post(self.set_stage, text),
+                                       cancelled=self.cancel_flag.is_set)
             self.post(self.on_download_done, path, mode, info)
         except Cancelled:
             self.post(self.on_download_ended, "Download cancelled.", False)
@@ -1315,12 +1388,10 @@ class YouTubeDownloader:
         self.app.mainloop()
 
 
-def self_test(url, out_dir):
+def self_test(url, out_dir, log):
     """Headless check of the built exe (used by CI): download a real video as MP4
-    and as MP3 through the same code the app uses. Returns log lines; raises on failure."""
-    log = [f"version: {APP_VERSION}"]
-    yt = YouTube(url)
-    log.append(f"title: {yt.title}")
+    and as MP3 through the same code the app uses. Appends to log; raises on failure."""
+    log.append(f"version: {APP_VERSION}")
     log.append(f"ffmpeg: {get_ffmpeg_path()}")
     icons = sorted(f[:-4] for f in os.listdir(ICON_DIR) if f.endswith(".svg"))
     for name in icons:
@@ -1330,10 +1401,20 @@ def self_test(url, out_dir):
     missing_fonts = [f for f, _ in DM_SANS.values() if not os.path.exists(os.path.join(FONT_DIR, f))]
     if missing_fonts:
         raise RuntimeError(f"fonts missing: {missing_fonts}")
+    attempts = []
+    try:
+        yt = open_video(url, attempts=attempts)
+    finally:
+        log.append("clients: " + ", ".join(attempts))
+    log.append(f"title: {yt.title}")
     for mode in ("video", "audio"):
-        path = download(yt, mode, "360p", out_dir)
+        attempts = []
+        try:
+            path = download_any_client(url, yt, mode, "360p", out_dir, attempts=attempts)
+        finally:
+            if attempts:
+                log.append(f"{mode} retries: " + ", ".join(attempts))
         log.append(f"{mode}: {os.path.basename(path)} ({os.path.getsize(path)} bytes)")
-    return log
 
 
 def update_test(stage, log_path):
@@ -1372,10 +1453,12 @@ if __name__ == "__main__":
         # The windowed exe has no console, so results go to a log file.
         test_url, log_path = sys.argv[2], os.path.abspath(sys.argv[3])
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        lines = []
         try:
-            lines, code = self_test(test_url, os.path.dirname(log_path)) + ["SELF-TEST PASSED"], 0
+            self_test(test_url, os.path.dirname(log_path), lines)
+            lines, code = lines + ["SELF-TEST PASSED"], 0
         except Exception as e:
-            lines, code = [f"SELF-TEST FAILED: {type(e).__name__}: {e}"], 1
+            lines, code = lines + [f"SELF-TEST FAILED: {type(e).__name__}: {e}"], 1
         with open(log_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         sys.exit(code)
